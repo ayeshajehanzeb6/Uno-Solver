@@ -1,0 +1,971 @@
+# UNO interactive desktop app - standalone file
+# Python 3.10+ with Tkinter, no pip packages needed.
+import random
+from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
+
+# UNO Monte Carlo Solver: 1 AI versus 3 random players.
+# Classic 108-card deck; no voluntary draws, stacking, Wild +4 challenges,
+# or UNO-call penalties. Start on a number card.
+COLORS = ('red', 'yellow', 'green', 'blue')
+WILDS = ('wild', 'wild_draw_four')
+SPECIAL = ('skip', 'reverse', 'draw_two')
+ROLLOUTS_PER_MOVE = 40       # Raise to 100+ for more accurate (slower) estimates.
+MAX_ROLLOUT_TURNS = 200
+PRIORITY = {'number': 1.0, 'skip': .7, 'reverse': .7,
+            'draw_two': .7, 'wild': .7, 'wild_draw_four': .7}
+NORMAL = {'priority': .30, 'color': .25, 'blocking': .15,
+          'inference': .10, 'future': .20}
+DANGER = {'priority': .20, 'color': .20, 'blocking': .35,
+          'inference': .10, 'future': .15}
+
+@dataclass(frozen=True)
+class Card:
+    color: str
+    kind: str
+    value: int | None = None
+
+    def __str__(self):
+        if self.kind == 'number':
+            return f'{self.color.upper()} {self.value}'
+        return ('' if self.color == 'wild' else self.color.upper() + ' ') + self.kind.upper().replace('_', ' ')
+
+
+def fresh_deck():
+    cards = []
+    for color in COLORS:
+        cards.append(Card(color, 'number', 0))
+        for value in range(1, 10):
+            cards.extend([Card(color, 'number', value)] * 2)
+        for kind in SPECIAL:
+            cards.extend([Card(color, kind)] * 2)
+    for kind in WILDS:
+        cards.extend([Card('wild', kind)] * 4)
+    assert len(cards) == 108
+    return cards
+
+
+class OpponentTracker:
+    """Approximate belief that an opponent holds at least one card of a color."""
+    def __init__(self, sizes):
+        self.sizes = sizes.copy()
+        self.beliefs = {pid: {c: self.prior(n) for c in COLORS}
+                        for pid, n in sizes.items()}
+
+    @staticmethod
+    def prior(n):
+        return 1 - (1 - 25 / 108) ** max(n, 0)
+
+    def clone(self):
+        other = OpponentTracker(self.sizes)
+        other.beliefs = {p: probs.copy() for p, probs in self.beliefs.items()}
+        return other
+
+    def draw(self, pid, n, forced_color=None):
+        if pid not in self.sizes or n == 0:
+            return
+        if forced_color in COLORS:
+            # No voluntary draws: the player lacked this color BEFORE drawing.
+            self.beliefs[pid][forced_color] = 0.0
+        for color in COLORS:
+            p = self.beliefs[pid][color]
+            self.beliefs[pid][color] = 1 - (1 - p) * (1 - 25 / 108) ** n
+        self.sizes[pid] += n
+
+    def play(self, pid, card):
+        if pid not in self.sizes:
+            return
+        old = self.sizes[pid]
+        new = max(0, old - 1)
+        self.sizes[pid] = new
+        for color in COLORS:
+            if new == 0:
+                p = 0.0
+            elif card.color == color:
+                p = self.prior(new)
+            else:
+                p = self.beliefs[pid][color] * new / max(old, 1)
+            self.beliefs[pid][color] = p
+
+
+class Game:
+    def __init__(self, seed=42, players=4):
+        if not 2 <= players <= 10:
+            raise ValueError('Players must be between 2 and 10')
+        self.rng = random.Random(seed)
+        self.hands = [[] for _ in range(players)]
+        self.draw_pile = fresh_deck()
+        self.rng.shuffle(self.draw_pile)
+        for _ in range(7):
+            for hand in self.hands:
+                hand.append(self.draw_pile.pop())
+        # Set aside starting action cards; put them at the bottom of the draw pile.
+        while True:
+            first = self.draw_pile.pop()
+            if first.kind == 'number':
+                break
+            self.draw_pile.insert(0, first)
+        self.discard = [first]
+        self.active_color = first.color
+        self.direction = 1
+        self.current = 0
+        self.turns = 0
+        self.tracker = OpponentTracker({p: 7 for p in range(1, players)})
+
+    def clone(self, seed):
+        other = Game.__new__(Game)
+        other.rng = random.Random(seed)
+        other.hands = [h.copy() for h in self.hands]
+        other.draw_pile = self.draw_pile.copy()
+        other.discard = self.discard.copy()
+        other.active_color = self.active_color
+        other.direction = self.direction
+        other.current = self.current
+        other.turns = self.turns
+        other.tracker = self.tracker.clone()
+        return other
+
+    def sampled_hidden_state(self, seed):
+        """Sample only from cards unseen by AI, not actual opponent hands/deck."""
+        sample = self.clone(seed)
+        unknown = list((Counter(fresh_deck()) -
+                        Counter(self.hands[0]) -
+                        Counter(self.discard)).elements())
+        sample.rng.shuffle(unknown)
+        sample.hands[0] = self.hands[0].copy()
+        for pid in range(1, len(self.hands)):
+            n = len(self.hands[pid])  # hand SIZE is public
+            sample.hands[pid] = [unknown.pop() for _ in range(n)]
+        sample.draw_pile = unknown
+        assert sum(map(len, sample.hands)) + len(sample.draw_pile) + len(sample.discard) == 108
+        return sample
+
+    def legal_indices(self, pid):
+        hand = self.hands[pid]
+        top = self.discard[-1]
+        legal = []
+        for i, card in enumerate(hand):
+            if card.kind == 'wild':
+                ok = True
+            elif card.kind == 'wild_draw_four':
+                ok = not any(c.color == self.active_color for c in hand)
+            else:
+                ok = (card.color == self.active_color or
+                      (card.kind == 'number' and top.kind == 'number'
+                       and card.value == top.value) or
+                      (card.kind != 'number' and card.kind == top.kind))
+            if ok:
+                legal.append(i)
+        return legal
+
+    def next_actor(self, card, pid):
+        direction = -self.direction if card.kind == 'reverse' else self.direction
+        step = 2 if card.kind in ('skip', 'draw_two', 'wild_draw_four') else 1
+        if card.kind == 'reverse' and len(self.hands) == 2:
+            step = 2
+        return (pid + direction * step) % len(self.hands)
+
+    def draw_one(self, pid):
+        if not self.draw_pile and len(self.discard) > 1:
+            self.draw_pile = self.discard[:-1]
+            self.discard = [self.discard[-1]]
+            self.rng.shuffle(self.draw_pile)
+        if not self.draw_pile:
+            return None
+        card = self.draw_pile.pop()
+        self.hands[pid].append(card)
+        return card
+
+    def play(self, pid, index, chosen_color):
+        if index not in self.legal_indices(pid):
+            raise ValueError('Illegal move')
+        card = self.hands[pid].pop(index)
+        if card.kind in WILDS and chosen_color not in COLORS:
+            raise ValueError('Wild needs a declared color')
+        next_pid = self.next_actor(card, pid)
+        self.discard.append(card)
+        self.active_color = chosen_color if card.kind in WILDS else card.color
+        self.tracker.play(pid, card)
+        if card.kind == 'reverse':
+            self.direction *= -1
+        drawn = 0
+        if card.kind in ('draw_two', 'wild_draw_four'):
+            target = (pid + self.direction) % len(self.hands)
+            for _ in range(2 if card.kind == 'draw_two' else 4):
+                if self.draw_one(target) is not None:
+                    drawn += 1
+            self.tracker.draw(target, drawn)  # penalty draw, not forced draw
+        self.current = next_pid
+        winner = pid if not self.hands[pid] else None
+        return card, drawn, winner
+
+    def turn(self, ai_policy, verbose=False):
+        """Run one turn; ai_policy returns (card_index, color)."""
+        pid = self.current
+        self.turns += 1
+        legal = self.legal_indices(pid)
+        if not legal:
+            old_color = self.active_color
+            card = self.draw_one(pid)
+            if card is None:
+                self.current = (pid + self.direction) % len(self.hands)
+                return None
+            self.tracker.draw(pid, 1, forced_color=old_color)
+            if verbose:
+                print(f'  Forced draw: {card if pid == 0 else "hidden"}')
+            # Only the freshly drawn card can be played this turn.
+            legal = self.legal_indices(pid)
+            fresh_index = len(self.hands[pid]) - 1
+            if fresh_index not in legal:
+                self.current = (pid + self.direction) % len(self.hands)
+                return None
+            legal = [fresh_index]
+        if pid == 0:
+            index, color = ai_policy(self, legal)
+        else:
+            index = self.rng.choice(legal)
+            card = self.hands[pid][index]
+            color = self.rng.choice(COLORS) if card.kind in WILDS else card.color
+        card, drawn, winner = self.play(pid, index, color)
+        if verbose:
+            name = 'AI' if pid == 0 else f'Random {pid}'
+            print(f'  {name} plays {card} (active: {self.active_color})')
+            if drawn:
+                target = (pid + self.direction) % len(self.hands)
+                print(f'  Random {target} draws {drawn} and skips' if target else f'  AI draws {drawn} and skips')
+        return winner
+
+
+class UNOSolver:
+    def __init__(self, rollouts=ROLLOUTS_PER_MOVE, seed=2026):
+        self.rollouts = rollouts
+        self.rng = random.Random(seed)
+
+    @staticmethod
+    def concentration(hand, index, color):
+        counts = Counter(c.color for j, c in enumerate(hand)
+                         if j != index and c.color in COLORS)
+        n = sum(counts.values())
+        if not n:
+            return 1.0
+        return .3 * max(counts.values()) / n + .7 * counts[color] / n
+
+    @staticmethod
+    def future_score(hand, index, color, max_depth=5):
+        """Optimistic connectivity search, not a prediction of opponents' play."""
+        top = hand[index]
+        rest = tuple(c for i, c in enumerate(hand) if i != index)
+        if not rest:
+            return 1.0
+        depth = min(len(rest), max_depth)
+
+        @lru_cache(None)
+        def dfs(mask, top_kind, top_value, active, left):
+            if not mask or not left:
+                return 0
+            best = 0
+            for j, card in enumerate(rest):
+                if not (mask & (1 << j)):
+                    continue
+                if card.kind == 'wild':
+                    legal = True
+                elif card.kind == 'wild_draw_four':
+                    legal = not any(k != j and mask & (1 << k)
+                                    and c.color == active for k, c in enumerate(rest))
+                else:
+                    legal = (card.color == active or
+                             (card.kind == 'number' and top_kind == 'number'
+                              and card.value == top_value) or
+                             (card.kind != 'number' and card.kind == top_kind))
+                if legal:
+                    next_mask = mask & ~(1 << j)
+                    colors = COLORS if card.kind in WILDS else (card.color,)
+                    for new_color in colors:
+                        best = max(best, 1 + dfs(next_mask, card.kind,
+                                                 card.value, new_color, left - 1))
+                if best >= left:
+                    break
+            return best
+
+        return dfs((1 << len(rest)) - 1, top.kind, top.value, color, depth) / depth
+
+    def heuristic_scores(self, game, legal):
+        pid = game.current
+        hand = game.hands[pid]
+        original_next = (pid + game.direction) % len(game.hands)
+        evaluations = []
+        for i in legal:
+            card = hand[i]
+            for color in (COLORS if card.kind in WILDS else (card.color,)):
+                next_pid = game.next_actor(card, pid)
+                dangerous = (len(game.hands[original_next]) <= 2 or
+                             (next_pid != pid and len(game.hands[next_pid]) <= 2))
+                w = DANGER if dangerous else NORMAL
+                p = PRIORITY[card.kind]
+                c = self.concentration(hand, i, color)
+                target_size = len(game.hands[original_next])
+                threat = 1 / target_size if target_size else 0
+                b = (threat if card.kind in ('draw_two', 'wild_draw_four')
+                     else .9 * threat if card.kind == 'skip'
+                     else (.9 if len(game.hands) == 2 else .6) * threat
+                     if card.kind == 'reverse' else 0)
+                if next_pid != pid and next_pid in game.tracker.beliefs:
+                    p_color = game.tracker.beliefs[next_pid][color]
+                    infer = 1 - p_color
+                    # Approximate chance of winning with a one-card hand.
+                    immediate_risk = (p_color + (1 - p_color) * .20)
+                    risk = .85 * immediate_risk if len(game.hands[next_pid]) == 1 else 0
+                else:
+                    infer, risk = .5, 0
+                f = self.future_score(hand, i, color)
+                score = (w['priority'] * p + w['color'] * c +
+                         w['blocking'] * b + w['inference'] * infer +
+                         w['future'] * f - risk)
+                evaluations.append((score, i, color))
+        return evaluations
+
+    def heuristic_choice(self, game, legal):
+        evaluations = self.heuristic_scores(game, legal)
+        maximum = max(x[0] for x in evaluations)
+        best = [x for x in evaluations if abs(x[0] - maximum) < 1e-10]
+        _, index, color = game.rng.choice(best)
+        return index, color
+
+    def rollout(self, sim):
+        """Simulate to a winner with AI's five-heuristic policy."""
+        for _ in range(MAX_ROLLOUT_TURNS):
+            winner = sim.turn(self.heuristic_choice)
+            if winner is not None:
+                return 1.0 if winner == 0 else 0.0
+        # Capped simulations aren't declared wins: small progress-based estimate.
+        sizes = [len(h) for h in sim.hands]
+        return .25 * (1 - sizes[0] / max(1, sum(sizes)))
+
+    def monte_carlo_choice(self, game, legal, verbose=True):
+        evaluations = self.heuristic_scores(game, legal)
+        actions = [(i, color) for _, i, color in evaluations]
+        prior = {(i, color): score for score, i, color in evaluations}
+        if len(actions) == 1:
+            return actions[0]
+        sums = {action: 0.0 for action in actions}
+        for _ in range(self.rollouts):
+            hidden_seed = self.rng.randrange(2**32)
+            base = game.sampled_hidden_state(hidden_seed)
+            continuation_seed = self.rng.randrange(2**32)
+            for action in actions:
+                sim = base.clone(continuation_seed)
+                _, _, winner = sim.play(0, action[0], action[1])
+                reward = 1.0 if winner == 0 else 0.0 if winner is not None else self.rollout(sim)
+                sums[action] += reward
+        ranked = sorted(actions, key=lambda a: (sums[a] / self.rollouts, prior[a]), reverse=True)
+        if verbose:
+            print('  Monte Carlo candidate evaluations:')
+            for action in ranked:
+                card = game.hands[0][action[0]]
+                print(f'    {str(card):19s} -> {action[1]:6s} | '
+                      f'est. win rate {sums[action] / self.rollouts:.1%} '
+                      f'| heuristic {prior[action]:.3f}')
+        return ranked[0]
+
+
+def main():
+    game = Game(seed=42, players=4)
+    solver = UNOSolver(rollouts=ROLLOUTS_PER_MOVE, seed=2026)
+    print('START:', game.discard[-1], '| active color:', game.active_color)
+    for turn in range(1, 2001):
+        pid = game.current
+        name = 'AI' if pid == 0 else f'Random {pid}'
+        print(f'\nTurn {turn}: {name} ({len(game.hands[pid])} cards)')
+        if pid == 0:
+            print('  Hand:', ', '.join(map(str, game.hands[0])))
+        winner = game.turn(lambda g, legal: solver.monte_carlo_choice(g, legal),
+                           verbose=True)
+        if winner is not None:
+            print(f'\nWINNER: {"AI" if winner == 0 else "Random " + str(winner)} in {turn} turns')
+            break
+    else:
+        print('\nTurn limit reached without winner.')
+    print('\nFinal hand sizes:', [len(h) for h in game.hands])
+    print('Winner:', 'None' if winner is None else ('AI' if winner == 0 else f'Random {winner}'))
+
+
+
+# ==========================================
+# UNO TABLETOP GUI - VERSION 2
+# Built with Tkinter (no extra pip packages)
+# ==========================================
+
+import tkinter as tk
+from tkinter import ttk
+from threading import Thread
+from queue import Queue, Empty
+import io
+import contextlib
+
+BG = '#101525'
+TABLE_BORDER = '#936536'
+FELT = '#135c46'
+FELT_DARK = '#104633'
+CREAM = '#fff7e6'
+MUTED = '#aebacc'
+GOLD = '#fbc65e'
+COLORS_HEX = {
+    'red': '#e33e3f', 'yellow': '#f5cc3b',
+    'green': '#20b16e', 'blue': '#3589eb',
+    'wild': '#24252f'
+}
+HUMAN = 1
+CARD_W = 78
+CARD_H = 115
+
+
+def pretty_card(card):
+    if card.kind == 'number':
+        return str(card.value)
+    return {'skip': '⊘', 'reverse': '↺',
+            'draw_two': '+2', 'wild': 'W',
+            'wild_draw_four': '+4'}[card.kind]
+
+
+def label_card(card):
+    return str(card).replace('WILD DRAW FOUR', 'WILD +4').replace('DRAW TWO', '+2')
+
+
+def rounded_rect(canvas, x1, y1, x2, y2, r=20, **kw):
+    # Smoothly rounded outline (Canvas has no native rounded rectangle).
+    p = [x1+r, y1, x2-r, y1, x2, y1, x2, y1+r,
+         x2, y2-r, x2, y2, x2-r, y2,
+         x1+r, y2, x1, y2, x1, y2-r,
+         x1, y1+r, x1, y1]
+    return canvas.create_polygon(p, smooth=True, splinesteps=12, **kw)
+
+
+def draw_card(cv, x, y, card=None, face_down=False,
+              w=CARD_W, h=CARD_H, selected=False, tag=''):
+    """Draw a card at x,y; tag keeps the whole drawing clickable."""
+    tags = (tag,) if tag else ()
+    edge = GOLD if selected else '#ffffff'
+    bg = '#24273b' if face_down or card is None else COLORS_HEX[card.color]
+    rounded_rect(cv, x+2, y+4, x+w+2, y+h+4, r=12,
+                 fill='#09151b', outline='', tags=tags)
+    rounded_rect(cv, x, y, x+w, y+h, r=12,
+                 fill=bg, outline=edge, width=3 if selected else 2, tags=tags)
+    cv.create_rectangle(x+7, y+7, x+w-7, y+h-7,
+                        fill='', outline='#d6e7e7', width=1, tags=tags)
+    if face_down or card is None:
+        cv.create_oval(x+13, y+22, x+w-13, y+h-22,
+                       fill='#e6403f', outline='#ffce59', width=3, tags=tags)
+        cv.create_text(x+w/2, y+h/2, text='UNO', fill='white',
+                       font=('Helvetica', max(13, int(w*.21)), 'bold italic'), tags=tags)
+        return
+    label = pretty_card(card)
+    ink = '#182235' if card.color == 'yellow' else '#fffef5'
+    if card.color == 'wild':
+        # Four-color wild medallion.
+        cx, cy, rad = x+w/2, y+h/2, min(w, h)*.29
+        for start, fill in [(0, COLORS_HEX['red']), (90, COLORS_HEX['yellow']),
+                            (180, COLORS_HEX['green']), (270, COLORS_HEX['blue'])]:
+            cv.create_arc(cx-rad, cy-rad, cx+rad, cy+rad,
+                          start=start, extent=90, style='pieslice',
+                          fill=fill, outline=fill, tags=tags)
+        cv.create_oval(cx-rad, cy-rad, cx+rad, cy+rad,
+                       fill='', outline='#fff9e6', width=2, tags=tags)
+        cv.create_text(cx, cy, text=label, fill='white',
+                       font=('Helvetica', max(16, int(w*.26)), 'bold'),
+                       tags=tags)
+    else:
+        cv.create_oval(x+11, y+24, x+w-11, y+h-24,
+                       fill='#fff9e5', outline='#ffffff', width=1, tags=tags)
+        cv.create_text(x+w/2, y+h/2, text=label,
+                       fill=bg if card.color != 'yellow' else '#ae7a00',
+                       font=('Helvetica', max(19, int(w*.34)), 'bold'), tags=tags)
+    cv.create_text(x+12, y+14, text=label, fill=ink, anchor='center',
+                   font=('Helvetica', max(10, int(w*.17)), 'bold'), tags=tags)
+    cv.create_text(x+w-12, y+h-14, text=label, fill=ink,
+                   font=('Helvetica', max(10, int(w*.17)), 'bold'), tags=tags)
+
+
+class UnoTabletop:
+    def __init__(self, root):
+        self.root = root
+        root.title('UNO TABLE · Play the Monte Carlo AI')
+        root.geometry('1120x840')
+        root.minsize(920, 740)
+        root.configure(bg=BG)
+        self.seed = 42
+        self.rollouts = tk.IntVar(value=12)
+        self.speed = tk.StringVar(value='Normal')
+        self.game = None
+        self.solver = None
+        self.finished = False
+        self.busy = False
+        self.pending_legal = None
+        self.winner = None
+        self.move_name = 'New round'
+        self.game_id = 0
+        self.bot_queue = Queue()
+        self.bot_thread_active = False
+        self.bot_pending_card = None
+        self.wild_popup = None
+        self.overlays = []
+
+        header = tk.Frame(root, bg=BG)
+        header.pack(fill='x', padx=24, pady=(14, 10))
+        tk.Label(header, text='UNO', fg='#ffdf66', bg=BG,
+                 font=('Helvetica', 31, 'bold italic')).pack(side='left')
+        tk.Label(header, text='TABLETOP', fg='white', bg=BG,
+                 font=('Helvetica', 13, 'bold')).pack(side='left', padx=12, pady=10)
+        tk.Button(header, text='NEW GAME', command=self.new_game,
+                  bg='#f9c94a', fg='#142030', activebackground='#ffe18b',
+                  relief='flat', padx=17, pady=9, cursor='hand2',
+                  font=('Helvetica', 11, 'bold')).pack(side='right', padx=(12, 0))
+        tk.Label(header, text='Pace', fg=MUTED, bg=BG,
+                 font=('Helvetica', 10)).pack(side='right', padx=(12, 5))
+        ttk.Combobox(header, textvariable=self.speed, state='readonly', width=8,
+                     values=('Relaxed', 'Normal', 'Fast')).pack(side='right')
+        tk.Label(header, text='AI rollouts', fg=MUTED, bg=BG,
+                 font=('Helvetica', 10)).pack(side='right', padx=(15, 5))
+        tk.Spinbox(header, from_=4, to=80, increment=4,
+                   textvariable=self.rollouts, width=4,
+                   font=('Helvetica', 11)).pack(side='right')
+
+        self.table = tk.Canvas(root, bg=BG, highlightthickness=0,
+                               height=475)
+        self.table.pack(fill='x', padx=14, pady=(0, 3))
+        self.table.bind('<Configure>', lambda e: self.draw_table())
+        self.status = tk.Label(root, text='', fg='#ffe5a2', bg=BG,
+                               font=('Helvetica', 12, 'bold'))
+        self.status.pack(pady=(0, 4))
+
+        human_header = tk.Frame(root, bg=BG)
+        human_header.pack(fill='x', padx=24, pady=(2, 5))
+        tk.Label(human_header, text='YOUR HAND', fg=CREAM, bg=BG,
+                 font=('Helvetica', 13, 'bold')).pack(side='left')
+        self.draw_btn = tk.Button(human_header, text='DRAW', command=self.force_draw,
+                                  bg='#f4cc54', fg='#172033', padx=16, pady=5,
+                                  cursor='hand2', relief='flat',
+                                  font=('Helvetica', 11, 'bold'))
+        self.draw_btn.pack(side='right')
+
+        hand_wrap = tk.Frame(root, bg=BG)
+        hand_wrap.pack(fill='x', padx=20)
+        self.hand_canvas = tk.Canvas(hand_wrap, bg=BG, height=146,
+                                     highlightthickness=0)
+        self.hand_canvas.pack(fill='x', expand=True)
+        self.hand_canvas.bind('<Configure>', lambda e: self.draw_hand())
+        self.hand_canvas.bind('<MouseWheel>', self.scroll_hand)
+        self.hand_canvas.bind('<Shift-MouseWheel>', self.scroll_hand)
+
+        log_area = tk.Frame(root, bg=BG)
+        log_area.pack(fill='both', expand=True, padx=23, pady=(6, 10))
+        tk.Label(log_area, text='MATCH COMMENTARY', fg=MUTED, bg=BG,
+                 font=('Helvetica', 10, 'bold')).pack(anchor='w')
+        self.events = tk.Text(log_area, bg='#1d2737', fg='#e6edf6',
+                              relief='flat', wrap='word', height=5,
+                              font=('Menlo', 10), padx=10, pady=8,
+                              state='disabled')
+        self.events.pack(fill='both', expand=True, pady=(4, 0))
+        self.new_game()
+
+    def log(self, msg):
+        self.events.configure(state='normal')
+        self.events.insert('end', msg + '\n')
+        self.events.see('end')
+        self.events.configure(state='disabled')
+
+    def pace_ms(self):
+        return {'Relaxed': 2000, 'Normal': 1250, 'Fast': 650}.get(self.speed.get(), 1250)
+
+    def later(self, delay, func):
+        token = self.game_id
+        def valid():
+            if token == self.game_id:
+                func()
+        self.root.after(delay, valid)
+
+    def new_game(self):
+        self.game_id += 1
+        self.game = Game(seed=self.seed, players=4)
+        self.seed += 1
+        try:
+            n = int(self.rollouts.get())
+        except (ValueError, tk.TclError):
+            n = 12
+        self.solver = UNOSolver(rollouts=max(4, min(80, n)),
+                                seed=self.seed+100)
+        self.pending_legal = None
+        self.finished = False
+        self.busy = False
+        self.winner = None
+        self.bot_thread_active = False
+        self.move_name = 'The game begins'
+        if self.wild_popup is not None:
+            self.wild_popup.destroy()
+            self.wild_popup = None
+        self.events.configure(state='normal')
+        self.events.delete('1.0', 'end')
+        self.events.configure(state='disabled')
+        self.log('New game! You sit at the bottom. AI is at the top.')
+        self.log('Play by clicking a highlighted card; no voluntary drawing.')
+        self.render()
+        self.later(900, self.advance_bots)
+
+    def player_name(self, pid):
+        return ['MONTE CARLO AI', 'YOU', 'RANDOM 2', 'RANDOM 3'][pid]
+
+    def player_badge(self, cv, x, y, pid):
+        g = self.game
+        active = g.current == pid and not self.finished
+        name = self.player_name(pid)
+        n = len(g.hands[pid])
+        fill = '#f5cc55' if active else '#17394a'
+        ink = '#172033' if active else CREAM
+        rounded_rect(cv, x-78, y-16, x+78, y+22, r=13,
+                     fill=fill, outline='#f8da79' if active else '#5b8b89', width=2)
+        cv.create_text(x, y-4, text=name, fill=ink,
+                       font=('Helvetica', 10, 'bold'))
+        cv.create_text(x, y+11, text=f'{n} cards', fill=ink,
+                       font=('Helvetica', 9))
+
+    def card_back_fan(self, cv, cx, cy, count=4, horizontal=True):
+        w, h = 35, 51
+        count = min(count, 5)
+        for i in range(count):
+            x = cx - (count*w*.25)/2 + i*w*.25
+            y = cy + (i % 2)*3
+            draw_card(cv, x, y, face_down=True, w=w, h=h)
+
+    def draw_table(self):
+        if not self.game:
+            return
+        cv = self.table
+        cv.delete('all')
+        W = max(cv.winfo_width(), 860)
+        H = 475
+        rounded_rect(cv, 18, 8, W-18, H-10, r=55,
+                     fill=TABLE_BORDER, outline='#c69a59', width=4)
+        rounded_rect(cv, 34, 22, W-34, H-26, r=46,
+                     fill=FELT, outline='#1f8966', width=4)
+        rounded_rect(cv, 56, 41, W-56, H-45, r=37,
+                     fill='', outline='#3b836c', width=2)
+        cv.create_oval(W/2-138, H/2-103, W/2+138, H/2+103,
+                      outline='#35765f', width=3)
+        cv.create_text(W/2, H/2+75, text='UNO TABLE',
+                       fill='#397c64', font=('Helvetica', 24, 'bold italic'))
+
+        # Other players surround the table.
+        self.player_badge(cv, W/2, 63, 0)
+        self.card_back_fan(cv, W/2-28, 93)
+        self.player_badge(cv, 137, 191, 3)
+        self.card_back_fan(cv, 106, 225, count=3)
+        self.player_badge(cv, W-137, 191, 2)
+        self.card_back_fan(cv, W-168, 225, count=3)
+        self.player_badge(cv, W/2, 413, 1)
+
+        # Cards and current information.
+        draw_card(cv, W/2-123, H/2-51, face_down=True, w=75, h=107)
+        draw_card(cv, W/2+31, H/2-51, card=self.game.discard[-1], w=75, h=107)
+        cv.create_text(W/2-87, H/2+76, text=f'DRAW · {len(self.game.draw_pile)}',
+                       fill=CREAM, font=('Helvetica', 10, 'bold'))
+        cv.create_text(W/2+67, H/2+76, text='DISCARD',
+                       fill=CREAM, font=('Helvetica', 10, 'bold'))
+        active = self.game.active_color
+        cv.create_oval(W/2-14, H/2-92, W/2+14, H/2-64,
+                      fill=COLORS_HEX[active], outline='#ffffff', width=2)
+        cv.create_text(W/2, H/2-103, text=active.upper(),
+                       fill=CREAM, font=('Helvetica', 9, 'bold'))
+        cv.create_text(W/2, H/2+7,
+                       text='↻' if self.game.direction == 1 else '↺',
+                       fill='#fce4aa', font=('Helvetica', 25, 'bold'))
+        cv.create_text(W/2, 352, text=self.move_name, fill='#fff4da',
+                       font=('Helvetica', 13, 'bold'))
+        if self.finished:
+            self.draw_winner_overlay(cv, W, H)
+
+    def draw_winner_overlay(self, cv, W, H):
+        # Persistent overlay, not a dismissing alert or a closed game window.
+        cv.create_rectangle(35, 22, W-35, H-26, fill='#091621',
+                            outline='#f7cd5a', width=3)
+        won = self.winner == HUMAN
+        title = 'YOU WIN!' if won else f'{self.player_name(self.winner)} WINS!'
+        cv.create_text(W/2, 145, text='GAME OVER', fill=GOLD,
+                       font=('Helvetica', 18, 'bold'))
+        cv.create_text(W/2, 214, text=title, fill=CREAM,
+                       font=('Helvetica', 34, 'bold'))
+        cv.create_text(W/2, 261, text=f'{self.game.turns} turns played',
+                       fill=MUTED, font=('Helvetica', 14))
+        rounded_rect(cv, W/2-105, 302, W/2+105, 352, r=15,
+                     fill='#f4c94c', outline='#fff2c4', width=2,
+                     tags=('replay',))
+        cv.create_text(W/2, 327, text='PLAY AGAIN',
+                       fill='#142230', font=('Helvetica', 13, 'bold'),
+                       tags=('replay',))
+        cv.tag_bind('replay', '<Button-1>', lambda e: self.new_game())
+        cv.configure(cursor='hand2')
+
+    def draw_hand(self):
+        if not self.game:
+            return
+        cv = self.hand_canvas
+        cv.delete('all')
+        cards = self.game.hands[HUMAN]
+        active = not self.finished and not self.busy and self.game.current == HUMAN
+        legal = (self.pending_legal if self.pending_legal is not None
+                 else self.game.legal_indices(HUMAN)) if active else []
+        step = 88
+        total_w = max(cv.winfo_width(), len(cards)*step + 10)
+        cv.configure(scrollregion=(0, 0, total_w, 144))
+        for i, card in enumerate(cards):
+            playable = i in legal
+            x = 4 + i * step
+            draw_card(cv, x, 6 if playable else 16, card=card,
+                      selected=playable, tag=f'hand_{i}')
+            if playable:
+                # Bind the entire collection of shapes rather than a Button
+                # that may need an additional focus/press cycle.
+                cv.tag_bind(f'hand_{i}', '<Button-1>',
+                            lambda e, index=i: self.play_human(index))
+                cv.tag_bind(f'hand_{i}', '<Enter>',
+                            lambda e: cv.configure(cursor='hand2'))
+                cv.tag_bind(f'hand_{i}', '<Leave>',
+                            lambda e: cv.configure(cursor=''))
+
+    def scroll_hand(self, event):
+        self.hand_canvas.xview_scroll(-1 if event.delta > 0 else 1, 'units')
+
+    def render(self):
+        if not self.game:
+            return
+        is_mine = (self.game.current == HUMAN and not self.busy
+                   and not self.finished)
+        legal = (self.pending_legal if self.pending_legal is not None
+                 else self.game.legal_indices(HUMAN)) if is_mine else []
+        need_draw = is_mine and self.pending_legal is None and not legal
+        self.draw_btn.configure(state='normal' if need_draw else 'disabled')
+        if self.finished:
+            status = f'Winner: {self.player_name(self.winner)} · Play again whenever you like.'
+        elif is_mine:
+            status = ('No playable cards — click DRAW.' if need_draw else
+                      'YOUR TURN — click a glowing card.' if self.pending_legal is None else
+                      'Your new card is playable. Click it to play.')
+        elif self.game.current == 0:
+            status = 'Monte Carlo AI is considering its options…'
+        else:
+            status = f'{self.player_name(self.game.current)} is taking a turn…'
+        self.status.configure(text=status)
+        self.draw_table()
+        self.draw_hand()
+
+    def force_draw(self):
+        g = self.game
+        if self.finished or self.busy or g.current != HUMAN or g.legal_indices(HUMAN):
+            return
+        previous_color = g.active_color
+        drawn = g.draw_one(HUMAN)
+        g.turns += 1
+        if drawn is None:
+            self.log('Draw pile empty; your turn passes.')
+            g.current = (HUMAN + g.direction) % 4
+            self.after_human()
+            return
+        g.tracker.draw(HUMAN, 1, forced_color=previous_color)
+        self.log(f'You draw {drawn}.')
+        last = len(g.hands[HUMAN])-1
+        if last in g.legal_indices(HUMAN):
+            self.pending_legal = [last]
+            self.move_name = 'You drew a playable card'
+            self.render()
+        else:
+            self.log('Drawn card cannot be played. Turn passes.')
+            g.current = (HUMAN + g.direction) % 4
+            self.move_name = 'You draw and pass'
+            self.after_human()
+
+    def play_human(self, index):
+        g = self.game
+        if self.finished or self.busy or g.current != HUMAN:
+            return
+        legal = self.pending_legal if self.pending_legal is not None else g.legal_indices(HUMAN)
+        if index not in legal:
+            return
+        card = g.hands[HUMAN][index]
+        if card.kind in WILDS:
+            self.choose_wild_color(index)
+        else:
+            self.commit_human(index, card.color)
+
+    def choose_wild_color(self, index):
+        if self.wild_popup is not None:
+            return
+        dialog = tk.Toplevel(self.root)
+        self.wild_popup = dialog
+        dialog.title('Choose Wild Color')
+        dialog.configure(bg=BG)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.geometry('460x200')
+        tk.Label(dialog, text='CHOOSE THE NEXT COLOR', bg=BG, fg=CREAM,
+                 font=('Helvetica', 16, 'bold')).pack(pady=(22, 16))
+        row = tk.Frame(dialog, bg=BG)
+        row.pack(padx=12)
+        def pick(c):
+            self.wild_popup = None
+            dialog.destroy()
+            self.commit_human(index, c)
+        for color in COLORS:
+            tk.Button(row, text=color.upper(), bg=COLORS_HEX[color],
+                      fg='#172033' if color == 'yellow' else 'white',
+                      relief='flat', height=3, width=10, cursor='hand2',
+                      font=('Helvetica', 10, 'bold'),
+                      command=lambda c=color: pick(c)).pack(side='left', padx=3)
+        def cancel():
+            self.wild_popup = None
+            dialog.destroy()
+        dialog.protocol('WM_DELETE_WINDOW', cancel)
+
+    def commit_human(self, index, color):
+        g = self.game
+        if self.finished or g.current != HUMAN:
+            return
+        if self.pending_legal is None:
+            g.turns += 1
+        card, drawn, winner = g.play(HUMAN, index, color)
+        self.pending_legal = None
+        self.log(f'You play {card} · active color {g.active_color}.')
+        self.move_name = f'YOU played {label_card(card)}'
+        if drawn:
+            target = (HUMAN + g.direction) % 4
+            self.log(f'{self.player_name(target)} draws {drawn} and skips.')
+        if winner is not None:
+            self.end_game(winner)
+        else:
+            self.after_human()
+
+    def after_human(self):
+        self.render()
+        self.later(self.pace_ms(), self.advance_bots)
+
+    def advance_bots(self):
+        if self.finished or self.busy or self.game.current == HUMAN:
+            self.render()
+            return
+        self.busy = True
+        self.render()
+        self.later(self.pace_ms(), self.prepare_bot)
+
+    def prepare_bot(self):
+        if self.finished or not self.busy or self.game.current == HUMAN:
+            return
+        g = self.game
+        pid = g.current
+        legal = g.legal_indices(pid)
+        if not legal:
+            g.turns += 1
+            prev_color = g.active_color
+            drawn = g.draw_one(pid)
+            if drawn is None:
+                self.log(f'{self.player_name(pid)} passes (no draw cards).')
+                self.move_name = f'{self.player_name(pid)} passes'
+                g.current = (pid + g.direction) % 4
+                self.bot_finished(None)
+                return
+            g.tracker.draw(pid, 1, forced_color=prev_color)
+            self.log(f'{self.player_name(pid)} draws a card.')
+            self.move_name = f'{self.player_name(pid)} draws'
+            newest = len(g.hands[pid])-1
+            if newest not in g.legal_indices(pid):
+                g.current = (pid + g.direction) % 4
+                self.bot_finished(None)
+                return
+            legal = [newest]
+        else:
+            g.turns += 1
+
+        if pid == 0 and len(legal) > 1:
+            # Simulate in a worker thread, never block Tk's event loop.
+            # GUI inputs and animation remain responsive during calculations.
+            snapshot = g.clone(seed=self.seed+g.turns)
+            local_solver = self.solver
+            token = self.game_id
+            q = self.bot_queue
+            def compute():
+                output = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(output):
+                        result = local_solver.monte_carlo_choice(snapshot, legal, verbose=True)
+                    q.put((token, pid, result, output.getvalue(), None))
+                except Exception as exc:
+                    q.put((token, pid, None, '', str(exc)))
+            self.bot_thread_active = True
+            Thread(target=compute, daemon=True).start()
+            self.poll_bot()
+        else:
+            idx = g.rng.choice(legal) if pid != 0 else legal[0]
+            card = g.hands[pid][idx]
+            color = g.rng.choice(COLORS) if card.kind in WILDS else card.color
+            self.later(400, lambda: self.commit_bot(pid, idx, color))
+
+    def poll_bot(self):
+        try:
+            token, pid, result, output, error = self.bot_queue.get_nowait()
+        except Empty:
+            self.later(75, self.poll_bot)
+            return
+        if token != self.game_id:
+            self.later(75, self.poll_bot)
+            return
+        self.bot_thread_active = False
+        if error:
+            self.busy = False
+            self.log('Monte Carlo evaluation failed: ' + error)
+            # Fallback to a legal move without closing the game.
+            legal = self.game.legal_indices(pid)
+            idx = legal[0]
+            card = self.game.hands[pid][idx]
+            color = self.game.rng.choice(COLORS) if card.kind in WILDS else card.color
+            self.later(300, lambda: self.commit_bot(pid, idx, color))
+            return
+        if output:
+            for line in output.strip().splitlines()[:12]:
+                self.log(line)
+        idx, color = result
+        self.later(350, lambda: self.commit_bot(pid, idx, color))
+
+    def commit_bot(self, pid, idx, color):
+        if self.finished or self.game.current != pid:
+            return
+        g = self.game
+        card, drawn, winner = g.play(pid, idx, color)
+        self.log(f'{self.player_name(pid)} plays {card} · {g.active_color}.')
+        self.move_name = f'{self.player_name(pid)} plays {label_card(card)}'
+        if drawn:
+            target = (pid + g.direction) % 4
+            self.log(f'{self.player_name(target)} draws {drawn} and skips.')
+        self.bot_finished(winner)
+
+    def bot_finished(self, winner):
+        self.busy = False
+        if winner is not None:
+            self.end_game(winner)
+            return
+        self.render()
+        if self.game.current != HUMAN:
+            self.later(self.pace_ms(), self.advance_bots)
+
+    def end_game(self, winner):
+        self.finished = True
+        self.busy = False
+        self.winner = winner
+        self.move_name = 'Round finished'
+        self.log('')
+        self.log('★ GAME OVER ★')
+        self.log(f'WINNER: {self.player_name(winner)} after {self.game.turns} turns.')
+        self.log('The result will stay visible until you choose New Game / Play Again.')
+        self.render()
+
+
+if __name__ == '__main__':
+    root = tk.Tk()
+    UnoTabletop(root)
+    root.mainloop()
