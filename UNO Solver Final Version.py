@@ -1,5 +1,3 @@
-# UNO interactive desktop app - standalone file
-# Python 3.10+ with Tkinter, no pip packages needed.
 import random
 from collections import Counter
 from dataclasses import dataclass
